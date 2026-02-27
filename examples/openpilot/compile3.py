@@ -1,5 +1,9 @@
-import os, sys, pickle, time, re
+import os, sys, pickle, time, re, functools
 import numpy as np
+try:
+  import cloudpickle
+except ImportError:
+  cloudpickle = None
 if "JIT_BATCH_SIZE" not in os.environ: os.environ["JIT_BATCH_SIZE"] = "0"
 
 from tinygrad import fetch, Tensor, TinyJit, Context, GlobalCounters, Device, dtypes
@@ -9,6 +13,9 @@ from tinygrad.nn.onnx import OnnxRunner
 
 OPENPILOT_MODEL = sys.argv[1] if len(sys.argv) > 1 else "https://github.com/commaai/openpilot/raw/v0.9.7/selfdrive/modeld/models/supercombo.onnx"
 OUTPUT = sys.argv[2] if len(sys.argv) > 2 else "/tmp/openpilot.pkl"
+
+def _onnx_jit_forward(run_onnx, **kwargs):
+  return next(iter(run_onnx({k: v.to(Device.DEFAULT) for k, v in kwargs.items()}).values())).cast("float32")
 
 def compile(onnx_file):
   run_onnx = OnnxRunner(onnx_file)
@@ -23,11 +30,14 @@ def compile(onnx_file):
   Tensor.manual_seed(100)
   inputs = {k:Tensor(Tensor.randn(*shp, dtype=input_types[k]).mul(8).realize().numpy(), device='NPY') for k,shp in sorted(input_shapes.items())}
   if not getenv("NPY_IMG"):
-    inputs = {k:Tensor(v.numpy(), device=Device.DEFAULT).realize() if 'img' in k else v for k,v in inputs.items()}
+    # When Device.DEFAULT is CL (e.g. KA2), put all inputs on DEFAULT so JIT captures for CL (policy has no 'img').
+    if Device.DEFAULT != "CPU":
+      inputs = {k: Tensor(v.numpy(), device=Device.DEFAULT).realize() for k, v in inputs.items()}
+    else:
+      inputs = {k:Tensor(v.numpy(), device=Device.DEFAULT).realize() if 'img' in k else v for k,v in inputs.items()}
   print("created tensors")
 
-  run_onnx_jit = TinyJit(lambda **kwargs:
-                         next(iter(run_onnx({k:v.to(Device.DEFAULT) for k,v in kwargs.items()}).values())).cast('float32'), prune=True)
+  run_onnx_jit = TinyJit(functools.partial(_onnx_jit_forward, run_onnx), prune=True)
   for i in range(3):
     GlobalCounters.reset()
     print(f"run {i}")
@@ -59,7 +69,11 @@ def compile(onnx_file):
     assert gated_read_image_count == allowed_gated_read_image, f"different gated read_image! {gated_read_image_count=}, {allowed_gated_read_image=}"
 
   with open(OUTPUT, "wb") as f:
-    pickle.dump(run_onnx_jit, f)
+    try:
+      import cloudpickle
+      cloudpickle.dump(run_onnx_jit, f)
+    except Exception:
+      pickle.dump(run_onnx_jit, f)
   mdl_sz = os.path.getsize(onnx_file)
   pkl_sz = os.path.getsize(OUTPUT)
   print(f"mdl size is {mdl_sz/1e6:.2f}M")
@@ -131,7 +145,7 @@ if __name__ == "__main__":
   onnx_file = fetch(OPENPILOT_MODEL)
   inputs, outputs = compile(onnx_file)
 
-  with open(OUTPUT, "rb") as f: pickle_loaded = pickle.load(f)
+  with open(OUTPUT, "rb") as f: pickle_loaded = (cloudpickle.load if cloudpickle else pickle.load)(f)
 
   test_vs_compile(pickle_loaded, inputs, outputs)
   if getenv("SELFTEST"):
