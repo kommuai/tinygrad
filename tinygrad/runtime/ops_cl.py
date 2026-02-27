@@ -19,6 +19,17 @@ def check(status):
   if status != 0: raise RuntimeError(f"OpenCL Error {status}: {cl_errors.get(status, 'Unknown error')}")
 def checked(ret, status): return (check(status.value), ret)[1]
 
+# Optional external context (e.g. openpilot modeld) so CL buffers from C++ are valid in tinygrad (same context).
+_external_cl_context: int | None = None
+_external_cl_device_id: int | None = None
+_external_cl_queue: int | None = None
+
+def set_external_cl_context(context_ptr: int, device_id_ptr: int, queue_ptr: int | None = None) -> None:
+  """Use this OpenCL context/device (and optionally queue) for the default CL device. When queue_ptr is set, C++ and tinygrad share one queue so prepare() can skip clFinish."""
+  global _external_cl_context, _external_cl_device_id, _external_cl_queue
+  _external_cl_context, _external_cl_device_id = context_ptr, device_id_ptr
+  _external_cl_queue = queue_ptr
+
 class CLCompiler(Compiler):
   def __init__(self, dev:CLDevice, compile_key:str):
     self.dev = dev
@@ -60,6 +71,7 @@ class CLProgram:
         fmt = cl.cl_image_format(cl.CL_RGBA, {2:cl.CL_HALF_FLOAT, 4:cl.CL_FLOAT}[dt.itemsize])
         desc = cl.cl_image_desc(cl.CL_MEM_OBJECT_IMAGE2D, dt.shape[1], dt.shape[0], image_row_pitch=dt.pitch, buffer=b)
         b = checked(cl.clCreateImage(self.dev.context, cl.CL_MEM_READ_WRITE, fmt, desc, None, status:=ctypes.c_int32()), status)
+        self.dev.pending_image_releases.append(b)  # release in synchronize() after kernel completes
       check(cl.clSetKernelArg(self.kernel, i, ctypes.sizeof(b), ctypes.byref(b)))
     for i,v in enumerate(vals,start=len(bufs)): check(cl.clSetKernelArg(self.kernel, i, 4, ctypes.byref(ctypes.c_int32(v))))
     if local_size is not None: global_size = cast(tuple[int,int,int], tuple(int(g*l) for g,l in zip(global_size, local_size)))
@@ -78,9 +90,14 @@ class CLAllocator(LRUAllocator['CLDevice']):
   def _alloc(self, size:int, options:BufferSpec) -> tuple[ctypes._CData, BufferSpec]:
     # Recalculate real size for texture
     if options.image is not None: size = options.image.pitch * options.image.shape[0]
+    if options.external_ptr is not None:
+      return (ctypes.c_void_p(options.external_ptr), options)
     return (checked(cl.clCreateBuffer(self.dev.context, cl.CL_MEM_READ_WRITE, size, None, status := ctypes.c_int32()), status), options)
   @suppress_finalizing
-  def _free(self, opaque:tuple[ctypes._CData, BufferSpec], options:BufferSpec): check(cl.clReleaseMemObject(opaque[0]))
+  def _free(self, opaque:tuple[ctypes._CData, BufferSpec], options:BufferSpec):
+    if options.external_ptr is not None:
+      return  # external buffer: do not release
+    check(cl.clReleaseMemObject(opaque[0]))
   def _copyin(self, dest:tuple[ctypes._CData, BufferSpec], src:memoryview):
     if mv_address(src) % 16: src = memoryview(bytearray(src))
     if (img:=dest[1].image):
@@ -100,29 +117,51 @@ class CLAllocator(LRUAllocator['CLDevice']):
 class CLDevice(Compiled):
   device_ids = None                 # this is global and only initted once
   def __init__(self, device:str=""):
-    if CLDevice.device_ids is None:
-      check(cl.clGetPlatformIDs(0, None, num_platforms := ctypes.c_uint32()))
-      check(cl.clGetPlatformIDs(num_platforms.value, platform_ids := (cl.cl_platform_id * num_platforms.value)(), None))
-      for device_type in [cl.CL_DEVICE_TYPE_GPU, cl.CL_DEVICE_TYPE_DEFAULT]:
-        err = cl.clGetDeviceIDs(platform_ids[0], device_type, 0, None, num_devices := ctypes.c_uint32())
-        if err == 0 and num_devices.value != 0: break
-      if DEBUG >= 1: print(f"CLDevice: got {num_platforms.value} platforms and {num_devices.value} devices")
-      CLDevice.device_ids = c.init_c_var((cl.cl_device_id * num_devices.value),
-                                         lambda x: check(cl.clGetDeviceIDs(platform_ids[0], device_type, num_devices, x, None)))
+    if _external_cl_context is not None and _external_cl_device_id is not None:
+      self.context = ctypes.cast(ctypes.c_void_p(_external_cl_context), cl.cl_context)
+      self.device_id = ctypes.cast(ctypes.c_void_p(_external_cl_device_id), cl.cl_device_id)
+      self.device_name = (cl.clGetDeviceInfo(self.device_id, cl.CL_DEVICE_NAME, 256,
+                                             buf := ctypes.create_string_buffer(256), None), buf.value.decode())[1]
+      self.driver_version = (cl.clGetDeviceInfo(self.device_id, cl.CL_DRIVER_VERSION, 256,
+                                                buf := ctypes.create_string_buffer(256), None), buf.value.decode())[1]
+      if DEBUG >= 1: print(f"CLDevice: using external context for {self.device_name}")
+      if _external_cl_queue is not None:
+        self.queue = ctypes.cast(ctypes.c_void_p(_external_cl_queue), cl.cl_command_queue)
+        self._external_queue = True  # do not release in synchronize or elsewhere
+      else:
+        self.queue = checked(cl.clCreateCommandQueue(self.context, self.device_id, cl.CL_QUEUE_PROFILING_ENABLE, status := ctypes.c_int32()), status)
+        self._external_queue = False
+      self.pending_copyin = []
+      self.pending_image_releases = []  # temporary images from CLProgram.__call__ (ImageDType), released in synchronize()
+      self.device_exts = (cl.clGetDeviceInfo(self.device_id, cl.CL_DEVICE_EXTENSIONS, 4096,
+                                             ctypes.byref(buf := ctypes.create_string_buffer(4096)),
+                                             ctypes.byref(total := ctypes.c_size_t())),
+                                             ctypes.string_at(buf, size=total.value).decode())[1]
+    else:
+      if CLDevice.device_ids is None:
+        check(cl.clGetPlatformIDs(0, None, num_platforms := ctypes.c_uint32()))
+        check(cl.clGetPlatformIDs(num_platforms.value, platform_ids := (cl.cl_platform_id * num_platforms.value)(), None))
+        for device_type in [cl.CL_DEVICE_TYPE_GPU, cl.CL_DEVICE_TYPE_DEFAULT]:
+          err = cl.clGetDeviceIDs(platform_ids[0], device_type, 0, None, num_devices := ctypes.c_uint32())
+          if err == 0 and num_devices.value != 0: break
+        if DEBUG >= 1: print(f"CLDevice: got {num_platforms.value} platforms and {num_devices.value} devices")
+        CLDevice.device_ids = c.init_c_var((cl.cl_device_id * num_devices.value),
+                                           lambda x: check(cl.clGetDeviceIDs(platform_ids[0], device_type, num_devices, x, None)))
 
-    self.device_id = CLDevice.device_ids[0 if ":" not in device else int(device.split(":")[1])]
-    self.device_name = (cl.clGetDeviceInfo(self.device_id, cl.CL_DEVICE_NAME, 256,
-                                           buf:=ctypes.create_string_buffer(256), None), buf.value.decode())[1]
-    self.driver_version = (cl.clGetDeviceInfo(self.device_id, cl.CL_DRIVER_VERSION, 256,
-                                              buf:=ctypes.create_string_buffer(256), None), buf.value.decode())[1]
-    if DEBUG >= 1: print(f"CLDevice: opening {self.device_name} with version {self.driver_version}")
-    self.context = checked(cl.clCreateContext(None, 1, self.device_id, CC_CB(), None, status := ctypes.c_int32()), status)
-    self.queue = checked(cl.clCreateCommandQueue(self.context, self.device_id, cl.CL_QUEUE_PROFILING_ENABLE, status), status)
-    self.pending_copyin: list[memoryview] = []
-    self.device_exts = (cl.clGetDeviceInfo(self.device_id, cl.CL_DEVICE_EXTENSIONS, 4096,
-                                           ctypes.byref(buf := ctypes.create_string_buffer(4096)),
-                                           ctypes.byref(total := ctypes.c_size_t())),
-                                           ctypes.string_at(buf, size=total.value).decode())[1]
+      self.device_id = CLDevice.device_ids[0 if ":" not in device else int(device.split(":")[1])]
+      self.device_name = (cl.clGetDeviceInfo(self.device_id, cl.CL_DEVICE_NAME, 256,
+                                             buf := ctypes.create_string_buffer(256), None), buf.value.decode())[1]
+      self.driver_version = (cl.clGetDeviceInfo(self.device_id, cl.CL_DRIVER_VERSION, 256,
+                                                buf := ctypes.create_string_buffer(256), None), buf.value.decode())[1]
+      if DEBUG >= 1: print(f"CLDevice: opening {self.device_name} with version {self.driver_version}")
+      self.context = checked(cl.clCreateContext(None, 1, self.device_id, CC_CB(), None, status := ctypes.c_int32()), status)
+      self.queue = checked(cl.clCreateCommandQueue(self.context, self.device_id, cl.CL_QUEUE_PROFILING_ENABLE, status), status)
+      self.pending_copyin = []
+      self.pending_image_releases = []
+      self.device_exts = (cl.clGetDeviceInfo(self.device_id, cl.CL_DEVICE_EXTENSIONS, 4096,
+                                             ctypes.byref(buf := ctypes.create_string_buffer(4096)),
+                                             ctypes.byref(total := ctypes.c_size_t())),
+                                             ctypes.string_at(buf, size=total.value).decode())[1]
 
     renderer = IntelRenderer if "cl_intel_subgroup_matrix_multiply_accumulate" in self.device_exts else OpenCLRenderer
     compiler = functools.partial(CLCompiler, self, f"{hashlib.md5(self.device_name.encode() + self.driver_version.encode()).hexdigest()}")
@@ -130,3 +169,44 @@ class CLDevice(Compiled):
   def synchronize(self):
     check(cl.clFinish(self.queue))
     self.pending_copyin.clear()
+    for mem in self.pending_image_releases:
+      try:
+        check(cl.clReleaseMemObject(mem))
+      except (TypeError, AttributeError):
+        pass
+    self.pending_image_releases.clear()
+
+
+# Helpers for openpilot modeld: keep policy inputs on GPU, one sync per frame.
+def _get_cl_mem_and_offset(buffer) -> tuple[ctypes._CData, int]:
+  from tinygrad.device import Buffer
+  assert buffer.device == "CL", "buffer must be on CL device"
+  base = buffer.base
+  mem = base._buf[0]
+  offset_elem = buffer.offset if buffer._base is not None else 0
+  offset_bytes = offset_elem * buffer.dtype.itemsize
+  return (mem, offset_bytes)
+
+
+def get_cl_buffer_ptr(buffer) -> int:
+  """Return integer pointer for Tensor.from_blob(..., device='CL')."""
+  mem, _ = _get_cl_mem_and_offset(buffer)
+  return ctypes.cast(mem, ctypes.c_void_p).value
+
+
+def enqueue_copy_buffer(device: CLDevice, src_buffer, dst_buffer,
+                        src_offset_bytes: int, dst_offset_bytes: int, size_bytes: int) -> None:
+  src_mem, src_off = _get_cl_mem_and_offset(src_buffer)
+  dst_mem, dst_off = _get_cl_mem_and_offset(dst_buffer)
+  check(cl.clEnqueueCopyBuffer(device.queue, src_mem, dst_mem,
+                               src_off + src_offset_bytes, dst_off + dst_offset_bytes,
+                               size_bytes, 0, None, None))
+
+
+def enqueue_write_buffer(device: CLDevice, dst_buffer, dst_offset_bytes: int,
+                         data: memoryview) -> None:
+  dst_mem, dst_off = _get_cl_mem_and_offset(dst_buffer)
+  nbytes = data.nbytes
+  check(cl.clEnqueueWriteBuffer(device.queue, dst_mem, False,
+                                dst_off + dst_offset_bytes, nbytes,
+                                from_mv(data), 0, None, None))
