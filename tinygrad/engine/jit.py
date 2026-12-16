@@ -4,7 +4,7 @@ from tinygrad.tensor import Tensor, all_tensors
 from tinygrad.helpers import flatten, merge_dicts, DEBUG, Context, BEAM, getenv, JIT, pluralize, VIZ, disable_gc
 from tinygrad.device import Buffer, MultiBuffer
 from tinygrad.dtype import DType, AddrSpace
-from tinygrad.uop.ops import UOp, PatternMatcher, Variable, Ops, rewrite_group, graph_rewrite
+from tinygrad.uop.ops import UOp, PatternMatcher, Variable, Ops, rewrite_group, graph_rewrite, sint
 from tinygrad.engine.realize import capturing, link_linear, run_linear
 from tinygrad.codegen.compile import compile_linear
 from tinygrad.codegen import create_linear
@@ -61,7 +61,7 @@ class CapturedJit(Generic[ReturnType]):
   _linear: UOp
   _externs: tuple[UOp, ...]  # the storage the jit holds, linked after the inputs
   expected_names: list[int|str]
-  expected_input_info: list[tuple[UOp, tuple[Variable, ...], DType, str]]  # (view, variables, dtype, device) per input
+  expected_input_info: list[tuple[UOp, tuple[sint, ...], tuple[Variable, ...], DType, str]]  # (view, shape, variables, dtype, device)
   var_vals: dict[str, int]  # the values of the Variables at capture, inputs are replaced every call
   _linears: dict[tuple[UOp, ...], tuple[UOp, dict[UOp, UOp]]] = field(default_factory=dict)  # aliased inputs -> (linked linear with copies, staging)
 
@@ -104,10 +104,10 @@ def _prepare_jit_inputs(args, kwargs):
   # collect buffer UOps (including MultiBuffer)
   input_buf_uops: list[UOp] = [u.base for u in input_uops if u.base.realized is not None]
   if len(set(input_buf_uops)) != len(input_buf_uops): raise JitError("duplicate inputs to JIT")
-  inputs = [(*(u.substitute({u.base:UOp(Ops.NOOP)}, extra_pm=mop_cleanup).unbind_all()), u.dtype, u.device) for u in input_uops]
+  inputs = [(*u.substitute({u.base:UOp(Ops.NOOP)}, extra_pm=mop_cleanup).unbind_all(), tuple(u.shape), u.dtype, u.device) for u in input_uops]
   _var_vals = merge_dicts([x[1] for x in inputs] + [dict(v.unbind() for v in (args + tuple(kwargs.values())) if isinstance(v, UOp))])
   var_vals = {k.expr:v for k,v in _var_vals.items()}
-  expected_input_info = [(x[0], tuple(sorted(x[1].keys(), key=lambda v: v.expr)), x[2], x[3]) for x in inputs]
+  expected_input_info = [(x[0], x[2], tuple(sorted(x[1].keys(), key=lambda v: v.expr)), x[3], x[4]) for x in inputs]
   return input_buf_uops, var_vals, names, expected_input_info
 
 class _TinyJit(Generic[ReturnType]):
@@ -127,7 +127,13 @@ class _TinyJit(Generic[ReturnType]):
 
   def __reduce__(self):
     assert self.captured is not None, "can't pickle an uncaptured JIT"
-    return self.__class__, (None, self.captured)
+    # Keep the original function when possible so a loaded capture can retarget to another device.
+    try:
+      import pickle as _p
+      _p.dumps(self.fxn)
+      return self.__class__, (self.fxn, self.captured, self.prune)
+    except Exception:
+      return self.__class__, (None, self.captured, self.prune)
 
   def __get__(self, obj, objtype): return functools.partial(self.__call__, obj) # add support for instance methods
 
@@ -184,7 +190,23 @@ class _TinyJit(Generic[ReturnType]):
       assert self.captured is not None
       if self.captured.expected_names != names: raise JitError(f"args mismatch in JIT: {self.captured.expected_names=} != {names}")
       if self.captured.expected_input_info != expected_input_info:
-        raise JitError(f"args mismatch in JIT: {self.captured.expected_input_info=} != {expected_input_info=}")
+        exp, got = self.captured.expected_input_info, expected_input_info
+        # Matching only dtype/device/variables can replay a capture with a different input view or shape.
+        def _slot_eq(a, b):
+          return (a[0], a[1], tuple(v.expr for v in a[2]), a[3], a[4]) == \
+                 (b[0], b[1], tuple(v.expr for v in b[2]), b[3], b[4])
+        same_device_match = len(exp) == len(got) and all(_slot_eq(a, b) for a, b in zip(exp, got))
+        if not same_device_match:
+          device_only_mismatch = (
+            self.fxn is not None
+            and len(exp) == len(got)
+            and all((a[0], a[1], tuple(v.expr for v in a[2]), a[3]) == \
+                    (b[0], b[1], tuple(v.expr for v in b[2]), b[3]) and a[4] != b[4] for a, b in zip(exp, got))
+          )
+          if device_only_mismatch:
+            self.reset()
+            return self.__call__(*args, **kwargs)
+          raise JitError(f"args mismatch in JIT: {self.captured.expected_input_info=} != {expected_input_info=}")
       ret = self.captured(input_buf_uops, var_vals)
 
     if JIT: self.cnt += 1

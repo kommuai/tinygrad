@@ -23,6 +23,13 @@ class TestJit(unittest.TestCase):
       x = (Tensor.arange(10).float() + i * 10).clone().realize()
       np.testing.assert_allclose(f(x).numpy(), x.numpy()[2:5] + 1)
 
+  def test_jit_rejects_changed_input_shape(self):
+    @TinyJit
+    def f(x): return (x + 1).realize()
+    for _ in range(3): np.testing.assert_array_equal(f(Tensor.ones(2)).numpy(), [2, 2])
+    with self.assertRaisesRegex(JitError, "args mismatch in JIT"):
+      f(Tensor.ones(3))
+
   @unittest.skipIf(isinstance(Device[Device.DEFAULT].renderer, X86Renderer), "estimates are wrong for x86")
   def test_global_counters_jit(self):
     @TinyJit
