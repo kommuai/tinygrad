@@ -18,6 +18,16 @@ cl_errors = {attr: k for k in dir(cl) if k.startswith("CL_") and isinstance(attr
 def check(status):
   if status != 0: raise RuntimeError(f"OpenCL Error {status}: {cl_errors.get(status, 'Unknown error')}")
 def checked(fn, *args): return (fn(*args, status:=ctypes.c_int32()), check(status.value))[0]
+
+_external_cl_context: int|None = None
+_external_cl_device_id: int|None = None
+_external_cl_queue: int|None = None
+
+def set_external_cl_context(context_ptr:int, device_id_ptr:int, queue_ptr:int|None=None) -> None:
+  """Use an application-owned OpenCL context and optional queue for the default CL device."""
+  global _external_cl_context, _external_cl_device_id, _external_cl_queue
+  _external_cl_context, _external_cl_device_id, _external_cl_queue = context_ptr, device_id_ptr, queue_ptr
+
 def info(fn, *args) -> str:
   check(fn(*args, 0, None, ctypes.byref(size:=ctypes.c_size_t())))
   return (check(fn(*args, size.value, buf:=ctypes.create_string_buffer(size.value), None)), buf.value.decode())[1]
@@ -86,6 +96,10 @@ Compiled.pm_encode += PatternMatcher([(UPat.sink(arg=KernelInfo("cl_compute_subm
 class CLAllocator(HostAllocator):
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
     if options.host or options.cpu_access: return super()._alloc(size, options)
+    if options.external_ptr is not None:
+      # external_ptr is borrowed; Allocator.do_free skips _free for this option.
+      mem = ctypes.cast(ctypes.c_void_p(options.external_ptr), cl.cl_mem)
+      return BufferStorage(options.external_ptr, mem)
     return BufferStorage(int.from_bytes(bytes(mem:=checked(cl.clCreateBuffer, self.dev.context, cl.CL_MEM_READ_WRITE, size, None)), "little"), mem)
 
   @suppress_finalizing
@@ -102,19 +116,29 @@ class CLDevice(Compiled):
   timestamp_divider = 3000 / 125 if OSX else 1000.0
 
   def __init__(self, device:str=""):
-    if CLDevice.device_ids is None:
-      check(cl.clGetPlatformIDs(1, platform:=cl.cl_platform_id(), num_platforms:=ctypes.c_uint32()))
-      for device_type in [cl.CL_DEVICE_TYPE_GPU, cl.CL_DEVICE_TYPE_DEFAULT]:
-        if cl.clGetDeviceIDs(platform, device_type, 0, None, num_devices:=ctypes.c_uint32()) == 0 and num_devices.value != 0: break
-      if DEBUG >= 1: print(f"CLDevice: got {num_platforms.value} platforms and {num_devices.value} devices")
-      CLDevice.device_ids = (check(cl.clGetDeviceIDs(platform, device_type, num_devices, ids:=(cl.cl_device_id * num_devices.value)(), None)), ids)[1]
+    if _external_cl_context is not None and _external_cl_device_id is not None:
+      self.context = ctypes.cast(ctypes.c_void_p(_external_cl_context), cl.cl_context)
+      self.cl_dev = ctypes.cast(ctypes.c_void_p(_external_cl_device_id), cl.cl_device_id)
+      self.queue = (ctypes.cast(ctypes.c_void_p(_external_cl_queue), cl.cl_command_queue) if _external_cl_queue is not None else
+                   checked(cl.clCreateCommandQueue, self.context, self.cl_dev, cl.CL_QUEUE_PROFILING_ENABLE))
+      self.device_ids = (self.cl_dev,)
+      if DEBUG >= 1: print("CLDevice: using external context")
+    else:
+      if CLDevice.device_ids is None:
+        check(cl.clGetPlatformIDs(1, platform:=cl.cl_platform_id(), num_platforms:=ctypes.c_uint32()))
+        for device_type in [cl.CL_DEVICE_TYPE_GPU, cl.CL_DEVICE_TYPE_DEFAULT]:
+          if cl.clGetDeviceIDs(platform, device_type, 0, None, num_devices:=ctypes.c_uint32()) == 0 and num_devices.value != 0: break
+        if DEBUG >= 1: print(f"CLDevice: got {num_platforms.value} platforms and {num_devices.value} devices")
+        CLDevice.device_ids = (check(cl.clGetDeviceIDs(platform, device_type, num_devices, ids:=(cl.cl_device_id * num_devices.value)(), None)), ids)[1]
 
-    self.cl_dev = CLDevice.device_ids[0 if ":" not in device else int(device.split(":")[1])]
+      self.cl_dev = CLDevice.device_ids[0 if ":" not in device else int(device.split(":")[1])]
+      self.context = checked(cl.clCreateContext, None, 1, self.cl_dev, CC_CB(), None)
+      self.queue = checked(cl.clCreateCommandQueue, self.context, self.cl_dev, cl.CL_QUEUE_PROFILING_ENABLE)
+
     self.device_name, self.driver_version = [info(cl.clGetDeviceInfo, self.cl_dev, p) for p in (cl.CL_DEVICE_NAME, cl.CL_DRIVER_VERSION)]
     if DEBUG >= 1: print(f"CLDevice: opening {self.device_name} with version {self.driver_version}")
-    self.context = checked(cl.clCreateContext, None, 1, self.cl_dev, CC_CB(), None)
-    self.queue = checked(cl.clCreateCommandQueue, self.context, self.cl_dev, cl.CL_QUEUE_PROFILING_ENABLE)
     self.var_vals = {to_name(device, n): int.from_bytes(bytes(h), "little") for n, h in (("context", self.context), ("queue", self.queue))}
+    self.pending_copyin: list[memoryview] = []
 
     arch = ",".join(exts:=info(cl.clGetDeviceInfo, self.cl_dev, cl.CL_DEVICE_EXTENSIONS).split())
     if "cl_khr_image2d_from_buffer" in exts:
@@ -134,6 +158,33 @@ class CLDevice(Compiled):
   def count(self) -> int: return len(unwrap(self.device_ids))
   def _wait_signal(self, sig:MMIOInterface|memoryview, value:int, timeout:int|None=None):
     check(cl.clFinish(self.queue))
+    self.pending_copyin.clear()
     for s, i in [(s, i) for b, st in self.prof_ents for s in [b.host.view(fmt='Q')] for i in (st - 1, st + 1) if s[i]]: # [event, 0]
       check(cl.clGetEventProfilingInfo(ev:=ctypes.cast(s[i], cl.cl_event), cl.CL_PROFILING_COMMAND_END, 8, s.addr + i * 8 + 8, None))
       s[i] = (check(cl.clReleaseEvent(ev)), 0)[1]
+
+
+def _get_cl_mem_and_offset(buffer) -> tuple[cl.cl_mem, int]:
+  assert buffer.device == "CL", "buffer must be on CL device"
+  base = buffer.base
+  mem = ctypes.cast(ctypes.c_void_p(base._buf), cl.cl_mem)
+  return mem, buffer.offset if buffer._base is not None else 0
+
+
+def get_cl_buffer_ptr(buffer) -> int:
+  """Return the OpenCL memory object handle for a Tinygrad CL buffer."""
+  mem, _ = _get_cl_mem_and_offset(buffer)
+  return ctypes.cast(mem, ctypes.c_void_p).value
+
+
+def enqueue_copy_buffer(device:CLDevice, src_buffer, dst_buffer, src_offset_bytes:int, dst_offset_bytes:int, size_bytes:int) -> None:
+  src_mem, src_off = _get_cl_mem_and_offset(src_buffer)
+  dst_mem, dst_off = _get_cl_mem_and_offset(dst_buffer)
+  check(cl.clEnqueueCopyBuffer(device.queue, src_mem, dst_mem, src_off + src_offset_bytes, dst_off + dst_offset_bytes,
+                               size_bytes, 0, None, None))
+
+
+def enqueue_write_buffer(device:CLDevice, dst_buffer, dst_offset_bytes:int, data:memoryview) -> None:
+  dst_mem, dst_off = _get_cl_mem_and_offset(dst_buffer)
+  device.pending_copyin.append(data)
+  check(cl.clEnqueueWriteBuffer(device.queue, dst_mem, False, dst_off + dst_offset_bytes, data.nbytes, from_mv(data), 0, None, None))
