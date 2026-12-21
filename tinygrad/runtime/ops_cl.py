@@ -2,7 +2,7 @@ from __future__ import annotations
 import ctypes, hashlib, functools
 from tinygrad.runtime.autogen import opencl as cl, libc
 from tinygrad.runtime.support import c
-from tinygrad.helpers import to_char_p_p, from_mv, cpu_profile, OSX, DEBUG, suppress_finalizing, unwrap, round_up, is_image_shape, to_name
+from tinygrad.helpers import to_char_p_p, from_mv, cpu_profile, OSX, DEBUG, suppress_finalizing, unwrap, round_up, is_image_shape, to_name, getenv
 from tinygrad.renderer.cstyle import OpenCLRenderer
 from tinygrad.device import BufferStorage, BufferSpec, HostAllocator, Compiled, MMIOInterface
 from tinygrad.renderer import Compiler, CompileError, TinyELF
@@ -32,13 +32,19 @@ def info(fn, *args) -> str:
   check(fn(*args, 0, None, ctypes.byref(size:=ctypes.c_size_t())))
   return (check(fn(*args, size.value, buf:=ctypes.create_string_buffer(size.value), None)), buf.value.decode())[1]
 
+def _cl_build_options() -> bytes:
+  # fp16 openpilot graphs tolerate fast-math; Mali's compiler benefits from mad/relaxed math.
+  return b"-cl-fast-relaxed-math -cl-mad-enable" if getenv("CL_FAST_MATH", 0) else b""
+
 class CLCompiler(Compiler):
   def __init__(self, dev:CLDevice):
     self.dev = dev
-    super().__init__(f"compile_cl_{hashlib.md5(dev.device_name.encode() + dev.driver_version.encode()).hexdigest()}")
+    self.build_options = _cl_build_options()
+    tag = dev.device_name.encode() + dev.driver_version.encode() + self.build_options
+    super().__init__(f"compile_cl_{hashlib.md5(tag).hexdigest()}")
   def compile(self, src:str) -> bytes:
     program = checked(cl.clCreateProgramWithSource, self.dev.context, 1, to_char_p_p([src.encode()]), None)
-    if cl.clBuildProgram(program, 1, self.dev.cl_dev, None, BP_CB(), None) != 0:
+    if cl.clBuildProgram(program, 1, self.dev.cl_dev, ctypes.c_char_p(self.build_options) if self.build_options else None, BP_CB(), None) != 0:
       raise CompileError(f"OpenCL Compile Error\n\n{info(cl.clGetProgramBuildInfo, program, self.dev.cl_dev, cl.CL_PROGRAM_BUILD_LOG)}")
     check(cl.clGetProgramInfo(program, cl.CL_PROGRAM_BINARY_SIZES, 8, ctypes.byref(size:=ctypes.c_size_t()), None))
     check(cl.clGetProgramInfo(program, cl.CL_PROGRAM_BINARIES, 8, ctypes.byref(ctypes.pointer(lib:=ctypes.create_string_buffer(size.value))), None))
@@ -94,13 +100,34 @@ Compiled.pm_encode += PatternMatcher([(UPat.sink(arg=KernelInfo("cl_compute_subm
 # device
 
 class CLAllocator(HostAllocator):
+  def __init__(self, dev):
+    super().__init__(dev)
+    self._cl_mems: set[int] = set()
+
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
     if options.host or options.cpu_access: return super()._alloc(size, options)
     if options.external_ptr is not None:
       # external_ptr is borrowed; Allocator.do_free skips _free for this option.
       mem = ctypes.cast(ctypes.c_void_p(options.external_ptr), cl.cl_mem)
       return BufferStorage(options.external_ptr, mem)
-    return BufferStorage(int.from_bytes(bytes(mem:=checked(cl.clCreateBuffer, self.dev.context, cl.CL_MEM_READ_WRITE, size, None)), "little"), mem)
+    handle = int.from_bytes(bytes(mem:=checked(cl.clCreateBuffer, self.dev.context, cl.CL_MEM_READ_WRITE, size, None)), "little")
+    self._cl_mems.add(handle)
+    return BufferStorage(handle, mem)
+
+  def _offset(self, buf:int, size:int, offset:int) -> int:
+    # Host-backed CL buffers are raw pointers. A cl_mem is an opaque driver object,
+    # so a view of one has to be a sub-buffer, not handle+offset.
+    if offset == 0: return buf
+    if buf not in self._cl_mems: return buf + offset
+    align = self.dev.mem_base_align
+    if offset % align:
+      raise RuntimeError(f"CL sub-buffer offset {offset} is not aligned to {align}")
+    region = cl.cl_buffer_region(origin=offset, size=size)
+    sub = checked(cl.clCreateSubBuffer, ctypes.cast(ctypes.c_void_p(buf), cl.cl_mem), cl.CL_MEM_READ_WRITE,
+                  cl.CL_BUFFER_CREATE_TYPE_REGION, ctypes.byref(region))
+    handle = int.from_bytes(bytes(sub), "little")
+    self._cl_mems.add(handle)
+    return handle
 
   @suppress_finalizing
   def _free(self, storage:BufferStorage, options:BufferSpec):
@@ -144,6 +171,8 @@ class CLDevice(Compiled):
     if "cl_khr_image2d_from_buffer" in exts:
       check(cl.clGetDeviceInfo(self.cl_dev, cl.CL_DEVICE_IMAGE_PITCH_ALIGNMENT, 4, ctypes.byref(ipa := ctypes.c_uint32()), None))
       arch += f",IMAGE_PITCH_ALIGNMENT={ipa.value}"
+    check(cl.clGetDeviceInfo(self.cl_dev, cl.CL_DEVICE_MEM_BASE_ADDR_ALIGN, 4, ctypes.byref(align_bits := ctypes.c_uint32()), None))
+    self.mem_base_align = max(1, align_bits.value // 8)
     super().__init__(device, CLAllocator(self), None, arch=arch)
     Compiled.pm_link += PatternMatcher([(UPat(Ops.ALLOC, name="p").store(UPat(Ops.PROGRAM, name="prg")), lambda p, prg, d=self:
       p.store(UOp(Ops.BINARY, arg=d.function(prg.src[3].arg, prg.src[0].arg.function_name))) if p.device == d.device else None)])

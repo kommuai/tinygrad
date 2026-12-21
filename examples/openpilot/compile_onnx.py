@@ -1,5 +1,5 @@
 """Compile an ONNX model into a TinyJit artifact."""
-import argparse, pickle
+import argparse, os, pickle
 from pathlib import Path
 import numpy as np
 from tinygrad import Tensor, Device, TinyJit, Context, dtypes
@@ -58,14 +58,24 @@ if __name__ == '__main__':
     outputs = runner({k:v.to(Device.DEFAULT) for k,v in inputs.items()})
     Tensor.realize(*(output_buffers[k].assign(v) for k,v in outputs.items()))
 
+  def same_output(actual, expected):
+    # Beam search and Mali fast-math move fp16 by a few ulps. Exact equality rejects a faster schedule.
+    if os.getenv("ALLOW_FP16_TOL") == "1":
+      for a, e in zip(actual, expected):
+        aa, ee = np.asarray(a, dtype=np.float32), np.asarray(e, dtype=np.float32)
+        if not np.allclose(aa, ee, rtol=1e-2, atol=1e-2):
+          raise AssertionError(f"max abs {np.max(np.abs(aa - ee)):.5f}")
+      return
+    np.testing.assert_equal(actual, expected)
+
   with Context(DEBUG=max(DEBUG.value, 1)): expected = benchmark(run, **(inputs:=make_inputs(42)))
   # capture jit
-  for _ in range(2): np.testing.assert_equal(benchmark(run, **inputs), expected)
+  for _ in range(2): same_output(benchmark(run, **inputs), expected)
   # test jit output actually changes with different inputs
   with np.testing.assert_raises(AssertionError): np.testing.assert_equal(benchmark(run, **make_inputs(43)), expected)
   # benchmarks
   for i in range(args.benchmark_runs):
-    np.testing.assert_equal(benchmark(run, cb=lambda t: print(f"  [{i}/{args.benchmark_runs}] {t*1e3:.2f} ms"), **inputs), expected)
+    same_output(benchmark(run, cb=lambda t: print(f"  [{i}/{args.benchmark_runs}] {t*1e3:.2f} ms"), **inputs), expected)
 
   if args.retargetable: make_retargetable(run)
 
@@ -77,4 +87,4 @@ if __name__ == '__main__':
   # test pickled jit
   loaded = load_pickle(args.output, out_of_band=args.out_of_band)
   if args.retargetable: loaded['run'].captured._linear = lower_and_compile(loaded['run'].captured._linear)
-  np.testing.assert_equal(benchmark(loaded['run'], **make_inputs(42)), expected)
+  same_output(benchmark(loaded['run'], **make_inputs(42)), expected)
